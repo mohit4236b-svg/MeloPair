@@ -227,6 +227,12 @@ document.addEventListener('DOMContentLoaded', () => {
         ytPlayer.playVideo();
         setPlayState(true);
         recordTrackPlayed(track);
+        // Background pre-warm next 2 tracks in Up Next
+        if (window.echoApi?.prefetchStream && Array.isArray(queue)) {
+          queue.slice(queueIndex + 1, queueIndex + 3).forEach(nextT => {
+            if (nextT?.id) window.echoApi.prefetchStream(nextT.id).catch(() => {});
+          });
+        }
         console.log(`[YouTube Engine] Now playing "${track.title}" (${videoId})`);
       } else {
         const slot = document.getElementById('ytPlayerSlot');
@@ -324,7 +330,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const kineticModeToggleBtn = null;
   const kineticModeLabel = null;
   const modeImmersiveBtn = null;
-  const modeStreamBtn = null;
   const immersiveLyricsViewport = null;
   const floatingKineticBtn = null;
   const lyricsModeLabel = null;
@@ -1694,7 +1699,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (kineticModeToggleBtn) kineticModeToggleBtn.classList.add('active');
       if (kineticModeLabel) kineticModeLabel.textContent = 'Kinetic Mode';
       if (modeImmersiveBtn) modeImmersiveBtn.classList.add('active');
-      if (modeStreamBtn) modeStreamBtn.classList.remove('active');
       if (immersiveLyricsViewport) immersiveLyricsViewport.classList.remove('hidden');
       if (lyricsScrollViewport) lyricsScrollViewport.classList.add('hidden');
       if (floatingKineticBtn) floatingKineticBtn.classList.add('hidden');
@@ -1708,7 +1712,6 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       if (kineticModeToggleBtn) kineticModeToggleBtn.classList.remove('active');
       if (kineticModeLabel) kineticModeLabel.textContent = 'Upward Stream';
-      if (modeStreamBtn) modeStreamBtn.classList.add('active');
       if (modeImmersiveBtn) modeImmersiveBtn.classList.remove('active');
       if (immersiveLyricsViewport) immersiveLyricsViewport.classList.add('hidden');
       if (lyricsScrollViewport) lyricsScrollViewport.classList.remove('hidden');
@@ -1772,13 +1775,6 @@ document.addEventListener('DOMContentLoaded', () => {
     modeImmersiveBtn.addEventListener('click', () => {
       setLyricsMode('immersive');
       showToast('Switched to Versi Kinetic Lyrics ✨');
-    });
-  }
-
-  if (modeStreamBtn) {
-    modeStreamBtn.addEventListener('click', () => {
-      setLyricsMode('stream');
-      showToast('Switched to Upward Stream 📜');
     });
   }
 
@@ -1921,6 +1917,25 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   window.toggleFavorite = toggleFavorite;
 
+  let activeQueueFilter = 'all';
+  document.querySelectorAll('.queue-filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextFilter = btn.dataset.filter || 'all';
+      activeQueueFilter = nextFilter;
+      document.querySelectorAll('.queue-filter-pill').forEach((b) => {
+        b.classList.toggle('active', (b.dataset.filter || 'all') === nextFilter);
+      });
+      if (currentTrack?.id && isAutoplayEnabled) {
+        queue = queue.filter((t, idx) => idx === queueIndex || !autoQueueTrackIds.has(t.id));
+        autoQueueTrackIds.clear();
+        isBuildingRadioMix = true;
+        renderQueueList();
+        window.renderNowPlayingDrawerQueue?.();
+        fetchRadioRecommendations(currentTrack, false);
+      }
+    });
+  });
+
   async function fetchRadioRecommendations(track, isExplicitStart = false) {
     if (!window.echoApi || !track?.id || !isAutoplayEnabled) return;
     const isTestMode = new URLSearchParams(window.location.search).get('test_crossfade') === '1';
@@ -1937,7 +1952,8 @@ document.addEventListener('DOMContentLoaded', () => {
         relatedResponse = await window.echoApi.getRelatedTracks({
           videoId: track.id,
           artist: track.artist,
-          title: track.title
+          title: track.title,
+          activeQueueIds: queue.map(t => t.id)
         });
       } catch (error) {
         console.warn('[Auto-Play Radio] Related-track provider failed; using search fallback:', error.message);
@@ -2883,6 +2899,12 @@ document.addEventListener('DOMContentLoaded', () => {
         isPlaybackPending = false;
         setPlayState(true);
         recordTrackPlayed(track);
+        // Background pre-warm next 2 tracks in Up Next
+        if (window.echoApi?.prefetchStream && Array.isArray(queue)) {
+          queue.slice(queueIndex + 1, queueIndex + 3).forEach(nextT => {
+            if (nextT?.id) window.echoApi.prefetchStream(nextT.id).catch(() => {});
+          });
+        }
         if (resumeAtPosition > 0) savePlaybackCheckpoint(Number(activeAudio.currentTime) || resumeAtPosition, true);
         logAudioRouteForTrack(track, activeAudio, 'direct start');
       } catch (err) {
@@ -2940,24 +2962,8 @@ document.addEventListener('DOMContentLoaded', () => {
       // Invalidate any in-flight radio fetch
       ++radioRecommendationRequestId;
       
-      const isTrackInExistingManualQueue = queue.length > 1 && 
-        queue.some(t => t.id === track.id) && 
-        queue.some(t => t.id !== track.id && !autoQueueTrackIds.has(t.id));
-
-      if (isTrackInExistingManualQueue) {
-        // Track was started within an existing manual/playlist queue (e.g. setQueue)
-        const idx = queue.findIndex(t => t.id === track.id);
-        if (idx !== -1) queueIndex = idx;
-        isBuildingRadioMix = false;
-        renderQueueList();
-        window.renderNowPlayingDrawerQueue?.();
-        executeTransition('manual', track, false);
-        return;
-      }
-
-      // Pure discovery start: Retain manual user-pinned tracks if any, otherwise clean start
-      const pinnedTracks = queue.filter(t => !autoQueueTrackIds.has(t.id) && t.isManualUserPin);
-      queue = [track, ...pinnedTracks];
+      // Pure discovery start: completely reset manualQueue to [track] and radioQueue to []
+      queue = [track];
       queueIndex = 0;
       autoQueueTrackIds.clear();
       isBuildingRadioMix = true;
@@ -3270,6 +3276,16 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     if (!tasteSetupComplete()) updateTasteOnboarding(null, false);
+    const mpSkipOnboardingBtn = document.getElementById('mpSkipOnboardingBtn');
+    if (mpSkipOnboardingBtn) {
+      mpSkipOnboardingBtn.addEventListener('click', () => {
+        safeStorageSet('melopair_taste_setup_v1', 'true');
+        if (tasteOnboarding) tasteOnboarding.classList.add('hidden');
+        if (window.echoApi?.markOnboardingComplete) {
+          window.echoApi.markOnboardingComplete(true).catch(() => {});
+        }
+      });
+    }
     const onboardingAccountCheckTimeout = setTimeout(() => {
       if (!firebaseSignedInUser && !tasteSetupComplete()) updateTasteOnboarding(null, true);
     }, 4500);

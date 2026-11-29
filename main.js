@@ -1,4 +1,24 @@
 const { app, BrowserWindow, ipcMain, shell, safeStorage, dialog } = require('electron');
+const { startLocalAudioServer: startLocalAudioProxy, getLocalAudioServerPort: getLocalAudioProxyPort } = require('./electron/audio-engine/LocalAudioServer');
+const { resolveStream: resolveInnerTubeDirect } = require('./electron/audio-engine/StreamResolver');
+const { VisitorSessionManager } = require('./electron/innertube/VisitorSessionManager');
+const { RelatedGraphRadioFetcher } = require('./electron/innertube/RelatedGraphRadioFetcher');
+const { TasteScoringEngine } = require('./electron/recommendation/TasteScoringEngine');
+
+let visitorSessionManager = null;
+let relatedGraphRadioFetcher = null;
+let tasteScoringEngine = null;
+const seedRotationMap = new Map();
+
+function getRadioEngines() {
+  if (!visitorSessionManager) {
+    const userDataDir = app.getPath('userData');
+    visitorSessionManager = new VisitorSessionManager(userDataDir);
+    relatedGraphRadioFetcher = new RelatedGraphRadioFetcher(visitorSessionManager);
+    tasteScoringEngine = new TasteScoringEngine(userDataDir);
+  }
+  return { visitorSessionManager, relatedGraphRadioFetcher, tasteScoringEngine };
+}
 const path = require('path');
 const http = require('http');
 const https = require('https');
@@ -1221,8 +1241,10 @@ async function resolveInnerTubeAudio(videoId) {
     const apiKey = page.body.match(/\bINNERTUBE_API_KEY\s*["']?\s*[:=]\s*["']([^"']+)["']/)?.[1];
     if (!apiKey) throw new Error('YouTube page did not provide an InnerTube API key.');
     const clients = [
-      { name: 'ANDROID', version: '20.10.38', userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' },
-      { name: 'IOS', version: '20.10.4', userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)' }
+      { name: 'VISIONOS', version: '0.1', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15' },
+      { name: 'ANDROID_VR', version: '1.65.10', userAgent: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip' },
+      { name: 'ANDROID', version: '21.03.38', userAgent: 'com.google.android.youtube/21.03.38 (Linux; U; Android 14) gzip' },
+      { name: 'IOS', version: '21.03.1', userAgent: 'com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)' }
     ];
     for (const client of clients) {
       const body = JSON.stringify({
@@ -1323,6 +1345,26 @@ async function resolveStreamUrl(videoId, metadata = {}, options = {}) {
       streamCache.set(videoId, saavnInfo);
       streamFailureReasons.delete(videoId);
       return saavnInfo;
+    }
+  }
+
+  // Fast-path: try direct InnerTube multi-client cascade first (no yt-dlp spawn, no HTML scrape)
+  if (!String(videoId).startsWith('saavn_')) {
+    const innerTubeResult = await resolveInnerTubeDirect(videoId, { forceRefresh: Boolean(options.forceRefresh) });
+    if (innerTubeResult?.url) {
+      const normalized = normalizeStreamResult({
+        url: innerTubeResult.url,
+        source: innerTubeResult.source,
+        headers: {
+          'User-Agent': innerTubeResult.userAgent,
+          'Referer': `https://www.youtube.com/watch?v=${videoId}`
+        },
+        timestamp: Date.now()
+      }, innerTubeResult.source);
+      streamCache.set(videoId, normalized);
+      streamFailureReasons.delete(videoId);
+      console.log('[DIAG-AUDIO] resolveStreamUrl InnerTube fast-path HIT for videoId:', videoId, 'source:', innerTubeResult.source);
+      return normalized;
     }
   }
 
@@ -1707,6 +1749,17 @@ app.whenReady().then(() => {
   }
   ensureUserBinaries();
   startAudioProxy();
+  startLocalAudioProxy().catch((err) => console.error('[LocalAudioProxy] Failed to start:', err));
+  ipcMain.handle('get-audio-proxy-port', async () => {
+    if (!getLocalAudioProxyPort()) await startLocalAudioProxy();
+    return getLocalAudioProxyPort();
+  });
+  ipcMain.handle('prefetch-stream', async (_event, videoId) => {
+    if (videoId && !String(videoId).startsWith('saavn_')) {
+      resolveInnerTubeDirect(videoId).catch(() => {});
+    }
+    return true;
+  });
   createWindow();
   setTimeout(() => {
     checkGitHubReleases(false).then(info => {
@@ -1741,7 +1794,14 @@ ipcMain.handle('window-close', () => mainWindow?.close());
 // Get streaming URL via local proxy with full CORS and byte-range headers
 ipcMain.handle('get-stream-url', async (event, track) => {
   const metadata = typeof track === 'object' && track ? track : { id: track };
-  const params = new URLSearchParams({ id: String(metadata.id || '') });
+  const trackId = String(metadata.id || '');
+  if (trackId && !trackId.startsWith('saavn_')) {
+    const localPort = getLocalAudioProxyPort() || await startLocalAudioProxy();
+    if (localPort) {
+      return `http://127.0.0.1:${localPort}/stream/${encodeURIComponent(trackId)}`;
+    }
+  }
+  const params = new URLSearchParams({ id: trackId });
   if (metadata.title) params.set('title', String(metadata.title));
   if (metadata.artist) params.set('artist', String(metadata.artist));
   if (metadata.duration) params.set('duration', String(metadata.duration));
@@ -1893,8 +1953,29 @@ function extractDurationFromStr(str) {
 }
 
 // Autoplay / Related tracks (Real YouTube Music Radio Up Next)
-ipcMain.handle('get-related-tracks', async (event, { videoId, artist, title }) => {
+ipcMain.handle('get-related-tracks', async (event, { videoId, artist, title, activeQueueIds = [] }) => {
+  try {
+    const { relatedGraphRadioFetcher: fetcher, tasteScoringEngine: scorer } = getRadioEngines();
+    const rot = seedRotationMap.get(videoId) || 0;
+    seedRotationMap.set(videoId, rot + 1);
+    const pool = await fetcher.fetchHybridRadioPool(videoId, artist || '', title || '', rot);
+    if (Array.isArray(pool) && pool.length > 0) {
+      const ranked = scorer.rankAndDiversify(pool, new Set(activeQueueIds), artist || '');
+      if (ranked.length > 0) return ranked;
+    }
+  } catch (err) {
+    console.warn('[MeloPairRadio] RelatedGraphRadioFetcher fallback:', err.message);
+  }
   return getYouTubeMusicNextQueue(videoId, artist, title);
+});
+
+ipcMain.handle('record-track-feedback', async (_event, { type, track }) => {
+  try {
+    const { tasteScoringEngine: scorer } = getRadioEngines();
+    if (type === 'completion') scorer.recordCompletion(track);
+    else if (type === 'early_skip') scorer.recordEarlySkip(track);
+  } catch (_) {}
+  return true;
 });
 
 // Fetch Synchronized Lyrics from LRCLIB (Enhanced Multi-pass Resolver)
